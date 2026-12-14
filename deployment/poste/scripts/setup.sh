@@ -69,7 +69,7 @@ start_container() {
     -e "HTTPS=OFF" \
     -v ${DATA_DIR}:/data:Z \
     --hostname mcp.com \
-    analogic/poste.io:2.5.5
+    analogic/poste.io:2.5.28@sha256:ec63235fc654ac88a146c63c016955b68e32532ab195a18743b22bb84bd37717
 
   # Check start status
   if [ $? -eq 0 ]; then
