@@ -201,7 +201,7 @@ if [ -f "./deployment/woocommerce/cache/wp-cli.phar" ]; then
 else
     echo "Downloading wp-cli.phar..."
     # Download to local first
-    curl -o deployment/woocommerce/cache/wp-cli.phar https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar
+    curl -L -o deployment/woocommerce/cache/wp-cli.phar https://github.com/wp-cli/wp-cli/releases/download/v2.12.0/wp-cli-2.12.0.phar
     
     # Copy to container
     $podman_or_docker cp deployment/woocommerce/cache/wp-cli.phar $WOO_WP:/tmp/wp-cli.phar
