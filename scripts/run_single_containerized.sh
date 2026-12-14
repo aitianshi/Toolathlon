@@ -154,6 +154,7 @@ fi
 ARTIFACT_STASH_DIR=""
 TRUSTED_STASH_DIR=""
 CURRENT_CONTAINER_BUNDLE=""
+EVAL_SNAPSHOT_IMAGE=""
 
 # Cleanup function
 cleanup() {
@@ -187,6 +188,11 @@ cleanup() {
         $CONTAINER_RUNTIME rm "$CONTAINER_NAME" >/dev/null 2>&1 || true
         echo "  ✓ Container stopped and removed"
     fi
+
+    if [ -n "$EVAL_SNAPSHOT_IMAGE" ]; then
+        $CONTAINER_RUNTIME rmi -f "$EVAL_SNAPSHOT_IMAGE" >/dev/null 2>&1 || true
+        EVAL_SNAPSHOT_IMAGE=""
+    fi
     echo "Cleanup completed"
     exit "$cleanup_exit_code"
 }
@@ -198,6 +204,15 @@ if [ ! -d "$TASK_SOURCE" ]; then
     echo "Error: Task directory does not exist: $TASK_SOURCE"
     exit 1
 fi
+
+# Only the Kubernetes tasks start a Kind cluster from inside the task
+# container, so only they get the container runtime's socket.
+TASK_NEEDS_K8S=$(uv run python -c '
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as config_file:
+    servers = json.load(config_file).get("needed_mcp_servers") or []
+print("true" if "k8s" in servers else "false")
+' "$TASK_SOURCE/task_config.json")
 
 # Prepare list of files to copy to container
 echo "Preparing project files..."
@@ -257,7 +272,9 @@ for envarg in "${EXTRA_ENV_ARGS[@]}"; do
 done
 
 # Add socket mount based on container runtime
-if [ "$CONTAINER_RUNTIME" = "podman" ]; then
+if [ "$TASK_NEEDS_K8S" != "true" ]; then
+    echo "No Kubernetes in this task: the container gets no container runtime socket"
+elif [ "$CONTAINER_RUNTIME" = "podman" ]; then
     echo "Configuring Podman environment..."
     PODMAN_SOCKET_FOUND=false
 
@@ -505,7 +522,9 @@ fi
 
 # Test Kind functionality
 echo "Testing Kind connection..."
-if $CONTAINER_RUNTIME exec --env DOCKER_API_VERSION=1.44 "$CONTAINER_NAME" $CONTAINER_RUNTIME version >/dev/null 2>&1; then
+if [ "$TASK_NEEDS_K8S" != "true" ]; then
+    echo "Skipped: no Kubernetes in this task"
+elif $CONTAINER_RUNTIME exec --env DOCKER_API_VERSION=1.44 "$CONTAINER_NAME" $CONTAINER_RUNTIME version >/dev/null 2>&1; then
     echo "✓ $CONTAINER_RUNTIME API accessible"
 else
     echo "✗ Cannot access $CONTAINER_RUNTIME API"
@@ -654,6 +673,13 @@ with open(sys.argv[1], "r", encoding="utf-8") as bundle_file:
         exit 1
     fi
 
+    # Snapshot the prepared container before the agent runs: every task but
+    # the Kubernetes ones is evaluated in a fresh container from it.
+    if [ "$TASK_NEEDS_K8S" != "true" ]; then
+        EVAL_SNAPSHOT_IMAGE="toolathlon-eval-snapshot:$CONTAINER_NAME"
+        $CONTAINER_RUNTIME commit "$CONTAINER_NAME" "$EVAL_SNAPSHOT_IMAGE" >/dev/null
+    fi
+
     echo "Step 3.3: Running prepared agent..."
     stage_trusted_bundle
     set +e
@@ -670,8 +696,21 @@ with open(sys.argv[1], "r", encoding="utf-8") as bundle_file:
         echo "✗ Agent failed, exit code: $AGENT_EXIT_CODE; restoring and evaluating anyway" >&2
     fi
 
-    # Keep the same live container: some tasks intentionally leave processes
-    # (for example kubectl port-forward) running for their evaluator to inspect.
+    # The Kubernetes tasks keep the same live container: they intentionally
+    # leave processes (for example kubectl port-forward) running for their
+    # evaluator to inspect.  Every other task is evaluated in a fresh container
+    # from the pre-agent snapshot, with the same mounts: the agent's outputs
+    # under dumps carry over, and nothing it changed or left running elsewhere
+    # in the container does.
+    if [ -n "$EVAL_SNAPSHOT_IMAGE" ]; then
+        echo "Step 3.3.1: Replacing the agent's container with the pre-agent snapshot..."
+        $CONTAINER_RUNTIME rm -f "$CONTAINER_NAME" >/dev/null
+        EVAL_CONTAINER_ARGS=("${START_CONTAINER_ARGS[@]}")
+        # The image is the third argument from the end: IMAGE sleep 7200.
+        EVAL_CONTAINER_ARGS[${#EVAL_CONTAINER_ARGS[@]}-3]="$EVAL_SNAPSHOT_IMAGE"
+        "${EVAL_CONTAINER_ARGS[@]}" >/dev/null
+    fi
+
     echo "Step 3.4: Restoring trusted evaluator artifacts..."
     uv run python -m scripts.containerized.task_artifact_guard restore \
         --runtime "$CONTAINER_RUNTIME" \
